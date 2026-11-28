@@ -96,10 +96,11 @@ function dumpPage(n,lines){return `--- page ${n} ---\n`+lines.map(L=>`y=${L.y.to
 
 async function parsePdf(file){
   if(!window.pdfjsLib)throw new Error('The PDF reader did not load. Check your internet connection and reload the page.');
-  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer()),isEvalSupported:false}).promise;
+  let doc;try{doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer()),isEvalSupported:false}).promise;}catch(e){throw new Error('This PDF is a picture of the report (it was saved with “Print to PDF”), so the numbers can’t be read. In Plex, use the report’s own PDF export/download instead of printing it.');}
   const records=new Map(),extra=[];let grand=null;lastPdfDump='';
   try{
     const p1=await doc.getPage(1);const firstText=(await p1.getTextContent()).items.map(i=>i.str).join(' ');
+    if(!firstText.trim())throw new Error('This PDF is a picture of the report (it was saved with “Print to PDF”), so the numbers can’t be read. In Plex, use the report’s own PDF export/download instead of printing it.');
     let m=firstText.match(/\b(\d{4}-\d{2}-\d{2})\s*-\s*(\d{4}-\d{2}-\d{2})/);
     const date=m?m[1]:'';
     m=firstText.match(/Shift Group\s*([123])(?:st|nd|rd)/i);
@@ -240,12 +241,20 @@ class Workbook{
       if(updates.has(a)){if(kidText(nc,'v')!==updates.get(a)||attrs(c)!==attrs(nc))throw new Error('Verification failed on '+a+'. Export cancelled.');}
       else if(ser.serializeToString(c)!==ser.serializeToString(nc))throw new Error('A non-input cell changed ('+a+'). Export cancelled.');
     }
-    const out=this.zip; // edit in place on a fresh load to keep the original pristine
-    const copy=await JSZip.loadAsync(await out.generateAsync({type:'uint8array'}));
-    copy.file(this.sheets[name],patched);
-    let wbx=await copy.file('xl/workbook.xml').async('string');
-    wbx=wbx.replace(/<calcPr\b[^>]*>/,t=>{t=t.replace(/\s(?:fullCalcOnLoad|forceFullCalc)="[^"]*"/g,'');return t.endsWith('/>')?t.slice(0,-2)+' fullCalcOnLoad="1" forceFullCalc="1"/>':t.slice(0,-1)+' fullCalcOnLoad="1" forceFullCalc="1">';});
-    copy.file('xl/workbook.xml',wbx);
+    // Rebuild the package entry by entry, in the original order, with no folder entries
+    // (Excel's Protected View rejects ZIPs that contain directory records).
+    const copy=new JSZip();
+    for(const f of Object.values(this.zip.files)){
+      if(f.dir)continue;
+      let data=await f.async('uint8array');
+      if(f.name===this.sheets[name])data=patched;
+      else if(f.name==='xl/workbook.xml'){
+        let wbx=new TextDecoder().decode(data);
+        wbx=wbx.replace(/<calcPr\b[^>]*>/,t=>{t=t.replace(/\s(?:fullCalcOnLoad|forceFullCalc)="[^"]*"/g,'');return t.endsWith('/>')?t.slice(0,-2)+' fullCalcOnLoad="1"/>':t.slice(0,-1)+' fullCalcOnLoad="1">';});
+        data=wbx;
+      }
+      copy.file(f.name,data,{createFolders:false,date:f.date,binary:typeof data!=='string'});
+    }
     const blob=await copy.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
     return {blob,cells:updates.size};
   }
