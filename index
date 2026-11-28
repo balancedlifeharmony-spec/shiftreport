@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShiftReport</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap">
+<style>
+:root{--bg:#06142B;--panel:#0B1D3A;--line:rgba(201,168,76,.25);--gold:#C9A84C;--text:#ECE6D6;--muted:#93A1B8;--ok:#4FBF8B;--warn:#E5A04A;--bad:#E8645F;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{background:var(--bg);color:var(--text)}
+body{font-family:Barlow,system-ui,"Segoe UI",sans-serif;font-size:15px;line-height:1.5}
+.wrap{max-width:900px;margin:0 auto;padding-block:28px 40px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:16px}
+h1{margin:0;font-family:"Barlow Condensed","Arial Narrow",sans-serif;font-size:30px;letter-spacing:.04em}
+h1 span{color:var(--gold)}
+.drops{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.drop{position:relative;padding:22px 18px;border:2px dashed var(--line);border-radius:12px;background:var(--panel);cursor:pointer;text-align:center;min-width:0}
+.drop:hover,.drop.over{border-color:var(--gold)}
+.drop.done{border-style:solid;border-color:var(--ok)}
+.drop.err{border-style:solid;border-color:var(--bad)}
+.drop input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.drop b{display:block;font-family:"Barlow Condensed","Arial Narrow",sans-serif;font-size:19px;letter-spacing:.06em}
+.drop small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+select{padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);font:inherit}
+.go{margin-left:auto;padding:12px 22px;border:none;border-radius:8px;background:var(--gold);color:#0B1D3A;font-family:"Barlow Condensed","Arial Narrow",sans-serif;font-weight:700;font-size:17px;letter-spacing:.08em;cursor:pointer}
+.go:disabled{background:rgba(233,228,214,.12);color:var(--muted);cursor:not-allowed}
+.msg{margin:0;padding:12px 14px;border-radius:8px;background:var(--panel);border-left:4px solid var(--muted)}
+.msg.ok{border-color:var(--ok)}.msg.warn{border-color:var(--warn)}.msg.bad{border-color:var(--bad)}
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+table{width:100%;border-collapse:collapse;min-width:520px}
+th,td{padding:9px 14px;border-bottom:1px solid rgba(233,228,214,.07);text-align:left}
+th{font-family:"Barlow Condensed","Arial Narrow",sans-serif;font-size:14px;letter-spacing:.08em;color:var(--muted)}
+.r{text-align:right;font-variant-numeric:tabular-nums}
+.s-ok{color:var(--ok)}.s-skip{color:var(--warn)}.s-none{color:var(--muted)}
+tfoot td{font-weight:600;border-bottom:none}
+@media (max-width:560px){.drops{grid-template-columns:1fr}.go{margin-left:0;width:100%}}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+</style>
+
+</head>
+<body>
+<div class="wrap">
+  <h1>SHIFT<span>REPORT</span></h1>
+  <div class="drops">
+    <label class="drop" id="dPdf"><input type="file" id="fPdf" accept=".pdf"><b>1 · Plex PDF</b><small id="nPdf">Drop or click</small></label>
+    <label class="drop" id="dXls"><input type="file" id="fXls" accept=".xlsx"><b>2 · Excel shift report</b><small id="nXls">Drop or click</small></label>
+  </div>
+  <div class="bar">
+    <label for="sheet">Sheet</label>
+    <select id="sheet" disabled><option>—</option></select>
+    <button class="go" id="go" type="button" disabled>3 · Download filled Excel</button>
+  </div>
+  <p class="msg" id="msg">Drop the Plex Daily Shifts PDF and the Excel shift report.</p>
+  <div class="tw"><table>
+    <thead><tr><th>Machine</th><th class="r">Row</th><th class="r">Produced</th><th class="r">Scrap</th><th>Status</th></tr></thead>
+    <tbody id="tb"></tbody>
+    <tfoot id="tf"></tfoot>
+  </table></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+"use strict";
+const NS='http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+const RELNS='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const ALIASES={FASCIAASSY:'ASSYFASCIA',R2ASSY:'ASSYR2',WAYMO:'ASSYWYM','3600A':'3600','1937ASSY':'ASSY1937','2063ASSY':'ASSY2063'};
+const key=s=>{const k=String(s).toUpperCase().replace(/[^A-Z0-9/]/g,'');return ALIASES[k]||k;};
+
+if(window.pdfjsLib){pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';}
+
+/* Text layout from pdf.js. Items are grouped into lines (same baseline), then into
+   "cells" (pieces close together on a line). Numbers are matched by right edge under
+   each Parts header, labels by any cell containing "Total:". */
+let lastPdfDump='';
+function pageLayout(items){
+  const it=items.filter(i=>i.str&&i.str.trim()).map(i=>{const h=Math.abs(i.height||Math.hypot(i.transform[2],i.transform[3]))||8;return {t:i.str,x:i.transform[4],y:i.transform[5],w:i.width,h,x1:i.transform[4]+i.width};});
+  it.sort((a,b)=>b.y-a.y||a.x-b.x);
+  const lines=[];
+  for(const s of it){let L=lines.find(l=>Math.abs(l.y-s.y)<2.5);if(!L){L={y:s.y,items:[]};lines.push(L);}L.items.push(s);}
+  for(const L of lines){
+    L.items.sort((a,b)=>a.x-b.x);
+    L.cells=[];let c=null;
+    for(const s of L.items){
+      const gap=c?s.x-c.x1:Infinity;
+      if(c&&gap<Math.max(3,s.h*1.2)){c.t+=(gap>s.h*.12&&!/\s$/.test(c.t)&&!/^\s/.test(s.t)?' ':'')+s.t;c.x1=Math.max(c.x1,s.x1);c.parts.push(s);}
+      else{c={t:s.t,x:s.x,x1:s.x1,y:L.y,h:s.h,parts:[s]};L.cells.push(c);}
+    }
+    for(const c of L.cells)c.t=c.t.replace(/\s+/g,' ').trim();
+  }
+  lines.sort((a,b)=>b.y-a.y);
+  return lines;
+}
+function dumpPage(n,lines){return `--- page ${n} ---\n`+lines.map(L=>`y=${L.y.toFixed(1)} | `+L.cells.map(c=>`[${c.x.toFixed(1)}–${c.x1.toFixed(1)}] ${c.t}`).join('  ')).join('\n');}
+
+async function parsePdf(file){
+  if(!window.pdfjsLib)throw new Error('The PDF reader did not load. Check your internet connection and reload the page.');
+  const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer()),isEvalSupported:false}).promise;
+  const records=new Map(),extra=[];let grand=null;lastPdfDump='';
+  try{
+    const p1=await doc.getPage(1);const firstText=(await p1.getTextContent()).items.map(i=>i.str).join(' ');
+    let m=firstText.match(/\b(\d{4}-\d{2}-\d{2})\s*-\s*(\d{4}-\d{2}-\d{2})/);
+    const date=m?m[1]:'';
+    m=firstText.match(/Shift Group\s*([123])(?:st|nd|rd)/i);
+    const shift=m?+m[1]:null;
+    const dumps=[];
+    for(let n=1;n<=doc.numPages;n++){
+      const page=await doc.getPage(n);const lines=pageLayout((await page.getTextContent()).items);
+      dumps.push(dumpPage(n,lines));lastPdfDump=dumps.join('\n\n');
+      const allItems=lines.flatMap(L=>L.items), allCells=lines.flatMap(L=>L.cells);
+      // Parts headers: an item or cell whose text ends with the word "Parts".
+      let headers=allItems.filter(s=>s.t.trim()==='Parts');
+      if(headers.length!==2)headers=allCells.filter(c=>/(^|\s)Parts$/.test(c.t));
+      if(headers.length!==2)continue;
+      headers.sort((a,b)=>a.x-b.x);const cols=headers.map(h=>h.x1);
+      const number=(line,x,label)=>{
+        // Plex splits long numbers over two baselines (e.g. "1,815.0" + "0"): join every fragment in this column within 5.3pt, top to bottom.
+        const frags=lines.filter(L=>Math.abs(L.y-line.y)<5.3).flatMap(L=>L.items).filter(s=>Math.abs(s.x1-x)<1.5&&/^[\d,.]+$/.test(s.t.trim())).sort((a,b)=>b.y-a.y);
+        if(!frags.length)throw new Error(`Page ${n}: “${label} Total:” has no number under a Parts column.`);
+        const raw=frags.map(f=>f.t.trim()).join('').replace(/,/g,'');const v=Number(raw);
+        if(!Number.isFinite(v)||v<0||!Number.isInteger(v))throw new Error(`Page ${n}: invalid part quantity “${raw}” for ${label}.`);
+        return v;
+      };
+      const nearCol=c=>cols.some(x=>Math.abs(c.x1-x)<6);
+      const tryNum=(L,x,label)=>{try{return number(L,x,label);}catch(e){if(/invalid/.test(e.message))throw e;return null;}};
+      for(const L of lines){
+        for(let ci=0;ci<L.cells.length;ci++){
+          const c=L.cells[ci];
+          const mm=c.t.match(/^(.*?)\s*\bTotal\b\s*(:?)\s*$/i)||c.t.match(/^(.*?)\s*\bTotal\s*(:)/i);
+          if(!mm)continue;
+          const colon=!!mm[2];
+          let label=mm[1].trim(),guessed=false;
+          if(!label&&ci>0&&!nearCol(L.cells[ci-1])){label=L.cells[ci-1].t.trim();guessed=/^[\d,.\s]+$/.test(label);}
+          if(!label){ // label printed on the line just above
+            const above=lines.filter(o=>o.y>L.y&&o.y-L.y<14).sort((p,q)=>p.y-q.y).flatMap(o=>o.cells).filter(o=>o.x<=c.x+20&&!nearCol(o)&&!/Total/i.test(o.t)&&!/^[\d,.\s]+$/.test(o.t));
+            if(above.length){label=above[0].t.trim();guessed=true;}
+          }
+          const U=label.toUpperCase();
+          if(['MANUFACTURING','PRODUCTION','QUALITY'].includes(U))continue;
+          const g=tryNum(L,cols[0],label||'Total'),q=tryNum(L,cols[1],label||'Total');
+          if(U==='GRAND'){if(g===null)throw new Error(`Page ${n}: the Grand Total row has no produced number.`);grand=[g,q??0];continue;}
+          if(!label||(g===null&&q===null))continue;
+          const row={label:label||`Unlabeled total (page ${n})`,good:g??0,scrap:q??0};
+          if(colon&&label&&!guessed&&g!==null&&q!==null){
+            const k=key(label);
+            if(!records.has(k))records.set(k,row);
+          }else extra.push(row);
+        }
+      }
+    }
+    if(!records.size&&!extra.length)throw new Error('No workcenter totals found in this PDF. Make sure it is the Plex Daily Shifts report.');
+    const sum=rs=>rs.reduce((t,r)=>[t[0]+r.good,t[1]+r.scrap],[0,0]);
+    for(const r of extra){let k=key(r.label);if(!records.has(k))records.set(k,r);}
+    const tot=sum([...records.values()]);
+    return {date,shift,records,grand,tot};
+  }finally{doc.destroy();}
+}
+
+const xml=s=>{const d=new DOMParser().parseFromString(s,'application/xml');if(d.getElementsByTagName('parsererror').length)throw new Error('The workbook contains XML that can’t be read.');return d;};
+const kid=(el,name)=>{for(const c of el.children)if(c.localName===name)return c;return null;};
+const kidText=(el,name)=>{const c=kid(el,name);return c?c.textContent:'';};
+function normPath(p){const out=[];for(const seg of p.split('/')){if(seg==='..')out.pop();else if(seg&&seg!=='.')out.push(seg);}return out.join('/');}
+function coord(a){const m=String(a).toUpperCase().match(/^\$?([A-Z]+)\$?(\d+)$/);if(!m)throw 0;let col=0;for(const c of m[1])col=col*26+c.charCodeAt(0)-64;return [col,+m[2]];}
+function inRange(a,ref){try{const p=ref.split(':');const [x,y]=coord(a),[x1,y1]=coord(p[0]),[x2,y2]=coord(p[p.length-1]);return x1<=x&&x<=x2&&y1<=y&&y<=y2;}catch(e){return true;}}
+
+class Workbook{
+  static async open(file){
+    const wb=new Workbook();wb.name=file.name;wb.zip=await JSZip.loadAsync(await file.arrayBuffer());
+    const names=Object.keys(wb.zip.files);
+    if(names.some(n=>n.startsWith('_xmlsignatures/')))throw new Error('Digitally signed workbooks aren’t supported. Save an unsigned copy and try again.');
+    if(!wb.zip.file('xl/workbook.xml'))throw new Error('This file isn’t an Excel .xlsx workbook.');
+    const root=xml(await wb.zip.file('xl/workbook.xml').async('string'));
+    const rels={};for(const r of xml(await wb.zip.file('xl/_rels/workbook.xml.rels').async('string')).getElementsByTagName('*'))if(r.localName==='Relationship')rels[r.getAttribute('Id')]=r.getAttribute('Target');
+    wb.sheets={};
+    for(const s of root.getElementsByTagNameNS(NS,'sheet')){const t=rels[s.getAttributeNS(RELNS,'id')];if(!t)continue;wb.sheets[s.getAttribute('name')]=t.startsWith('/')?t.slice(1):normPath('xl/'+t);}
+    wb.strings=[];
+    const ss=wb.zip.file('xl/sharedStrings.xml');
+    if(ss){const d=xml(await ss.async('string'));for(const si of d.documentElement.children)if(si.localName==='si'){let t='';for(const x of si.getElementsByTagNameNS(NS,'t'))t+=x.textContent;wb.strings.push(t);}}
+    return wb;
+  }
+  value(c){if(!c)return '';const v=kidText(c,'v');const t=c.getAttribute('t');
+    if(t==='s')return v?(this.strings[+v]??''):'';
+    if(t==='inlineStr'){let s='';for(const x of c.getElementsByTagNameNS(NS,'t'))s+=x.textContent;return s;}
+    return v;}
+  async sheet(name){const raw=await this.zip.file(this.sheets[name]).async('string');const doc=xml(raw);const cells=new Map();for(const c of doc.getElementsByTagNameNS(NS,'c'))cells.set(c.getAttribute('r'),c);return {raw,doc,cells};}
+  async plan(name,records){
+    const {doc,cells}=await this.sheet(name);
+    const val=a=>this.value(cells.get(a)).trim();
+    if(!(val('B7').toLowerCase().includes('machine')&&val('G7').toLowerCase().includes('good parts')&&val('H7').toLowerCase().includes('scrap')))
+      throw new Error('This worksheet has an unexpected layout. ShiftReport needs “Machine #” in B7, “Good Parts” in G7 and “Scrap” in H7.');
+    let end=null;for(let i=8;i<500;i++){if(val('A'+i).toLowerCase()==='totals'||val('B'+i).toLowerCase()==='totals'){end=i;break;}}
+    if(end===null)throw new Error('Can’t find the Totals row under the machine list.');
+    const rows=new Map();
+    for(let i=8;i<end;i++){const m=val('B'+i);if(!['','0','none'].includes(m.toLowerCase())){const k=key(m);if(!rows.has(k))rows.set(k,[]);rows.get(k).push([i,m]);}}
+    const prot=[];for(const m of doc.getElementsByTagNameNS(NS,'mergeCell'))prot.push(m.getAttribute('ref'));for(const f of doc.getElementsByTagNameNS(NS,'f'))if(f.getAttribute('ref'))prot.push(f.getAttribute('ref'));
+    const plan=[],missing=[],blocked=[],absent=[];
+    for(const [k,r] of records){
+      const rs=rows.get(k)||[];
+      if(!rs.length){missing.push({...r,reason:'No machine row in this sheet'});continue;}
+      if(rs.length!==1){blocked.push({...r,reason:'Machine appears in rows '+rs.map(x=>x[0]).join(', ')});continue;}
+      const [i,m]=rs[0];
+      const tg=['G','H'].map(c=>cells.get(c+i));
+      if(tg.some(c=>!c||kid(c,'f')||(c.getAttribute('t')||'n')!=='n'||c.hasAttribute('cm')||c.hasAttribute('vm'))){blocked.push({...r,row:i,machine:m,reason:'Input cell is missing, a formula or not a plain number'});continue;}
+      if(prot.some(ref=>inRange('G'+i,ref)||inRange('H'+i,ref))){blocked.push({...r,row:i,machine:m,reason:'Merged or formula-controlled range'});continue;}
+      plan.push({row:i,machine:m,label:r.label,good:r.good,scrap:r.scrap,oldG:val('G'+i),oldH:val('H'+i),part:val('C'+i)});
+    }
+    for(const [k,rs] of rows)if(!records.has(k))for(const [i,m] of rs)absent.push({row:i,machine:m,part:val('C'+i)});
+    plan.sort((a,b)=>a.row-b.row);
+    let sheetDate;const f5=val('F5');const n=Number(f5);
+    if(f5!==''&&Number.isFinite(n)){const d=new Date(Date.UTC(1899,11,30)+n*864e5);sheetDate=d.toISOString().slice(0,10);}else sheetDate=f5||'unknown';
+    const sm=val('A6').match(/Shift:\s*(\d)/i);
+    return {plan,missing,blocked,absent,sheetDate,sheetShift:sm?+sm[1]:null};
+  }
+  async export(name,plan){
+    const {raw,cells}=await this.sheet(name);
+    const updates=new Map();for(const r of plan){updates.set('G'+r.row,String(r.good));updates.set('H'+r.row,String(r.scrap));}
+    let patched=raw;
+    for(const [addr,value] of updates){
+      const re=new RegExp('<c\\b(?=[^>]*\\br="'+addr+'")[^>]*?(?:/>|>[\\s\\S]*?</c>)','g');
+      let n=0;
+      patched=patched.replace(re,cell=>{
+        n++;
+        const open=cell.match(/^<c\b[^>]*>/)[0];const t=(open.match(/\bt="([^"]*)"/)||[,'n'])[1];
+        if(/<f[\s>\/]/.test(cell)||t!=='n')throw new Error('Unsafe cell '+addr+'. Export cancelled.');
+        const v='<v>'+value+'</v>';
+        if(cell.endsWith('/>')&&!cell.includes('</c>'))return cell.slice(0,-2)+'>'+v+'</c>';
+        const vre=/<v(?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/v>)/;
+        if(vre.test(cell))return cell.replace(vre,v);
+        return cell.replace('</c>',v+'</c>');
+      });
+      if(n!==1)throw new Error(`Expected exactly one cell ${addr}, found ${n}. Export cancelled.`);
+    }
+    // Verify: same cells, only G/H values changed.
+    const after=xml(patched);const neu=new Map();for(const c of after.getElementsByTagNameNS(NS,'c'))neu.set(c.getAttribute('r'),c);
+    if(neu.size!==cells.size||[...cells.keys()].some(k=>!neu.has(k)))throw new Error('Cell addresses changed during patching. Export cancelled.');
+    const ser=new XMLSerializer();const attrs=el=>[...el.attributes].map(a=>a.name+'='+a.value).sort().join('|');
+    for(const [a,c] of cells){
+      const nc=neu.get(a);
+      if(updates.has(a)){if(kidText(nc,'v')!==updates.get(a)||attrs(c)!==attrs(nc))throw new Error('Verification failed on '+a+'. Export cancelled.');}
+      else if(ser.serializeToString(c)!==ser.serializeToString(nc))throw new Error('A non-input cell changed ('+a+'). Export cancelled.');
+    }
+    const out=this.zip; // edit in place on a fresh load to keep the original pristine
+    const copy=await JSZip.loadAsync(await out.generateAsync({type:'uint8array'}));
+    copy.file(this.sheets[name],patched);
+    let wbx=await copy.file('xl/workbook.xml').async('string');
+    wbx=wbx.replace(/<calcPr\b[^>]*>/,t=>{t=t.replace(/\s(?:fullCalcOnLoad|forceFullCalc)="[^"]*"/g,'');return t.endsWith('/>')?t.slice(0,-2)+' fullCalcOnLoad="1" forceFullCalc="1"/>':t.slice(0,-1)+' fullCalcOnLoad="1" forceFullCalc="1">';});
+    copy.file('xl/workbook.xml',wbx);
+    const blob=await copy.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+    return {blob,cells:updates.size};
+  }
+}
+
+
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const fmt=n=>Number(n).toLocaleString('en-CA');
+const S={pdf:null,wb:null,sheet:null,res:null};
+function msg(t,c){const m=$('msg');m.textContent=t;m.className='msg'+(c?' '+c:'');}
+
+async function load(file){
+  if(!file)return;
+  const isPdf=/\.pdf$/i.test(file.name),isX=/\.xlsx$/i.test(file.name);
+  if(!isPdf&&!isX){msg('Use a .pdf from Plex or an .xlsx workbook.','bad');return;}
+  const d=$(isPdf?'dPdf':'dXls'),n=$(isPdf?'nPdf':'nXls');
+  n.textContent='Reading '+file.name+'…';d.classList.remove('done','err');
+  try{
+    if(isPdf){S.pdf=await parsePdf(file);}
+    else{
+      S.wb=await Workbook.open(file);
+      const names=Object.keys(S.wb.sheets),norm=x=>x.trim().toLowerCase();
+      const pick=names.find(x=>norm(x)==='afts')||names.find(x=>norm(x).startsWith('aft'))||names.find(x=>/^(mid|day)/.test(norm(x)))||names[0];
+      const sel=$('sheet');sel.textContent='';for(const x of names){const o=document.createElement('option');o.value=o.textContent=x;sel.append(o);}
+      sel.disabled=false;sel.value=S.sheet=pick;
+    }
+    n.textContent=file.name;d.classList.add('done');
+  }catch(e){n.textContent=file.name;d.classList.add('err');if(isPdf)S.pdf=null;else S.wb=null;msg(e.message||String(e),'bad');show();return;}
+  run();
+}
+
+async function run(){
+  S.res=null;$('go').disabled=true;
+  if(!S.pdf){msg(S.wb?'Now drop the Plex PDF.':'Drop the Plex Daily Shifts PDF and the Excel shift report.');show();return;}
+  if(!S.wb){msg(`PDF read: ${S.pdf.records.size} workcenters. Now drop the Excel shift report.`);show();return;}
+  try{
+    S.res=await S.wb.plan(S.sheet,S.pdf.records);
+    const r=S.res,notes=[];
+    if(!r.plan.length)throw new Error(`No machine names in sheet “${S.sheet}” match the PDF. Pick the right sheet.`);
+    notes.push(`${r.plan.length} machines ready to fill on “${S.sheet}”.`);
+    if(S.pdf.grand&&(S.pdf.grand[0]!==S.pdf.tot[0]||S.pdf.grand[1]!==S.pdf.tot[1]))notes.push(`Note: PDF Grand Total is ${fmt(S.pdf.grand[0])} / ${fmt(S.pdf.grand[1])}; machine rows add up to ${fmt(S.pdf.tot[0])} / ${fmt(S.pdf.tot[1])}.`);
+    if(S.pdf.date&&r.sheetDate&&S.pdf.date!==r.sheetDate)notes.push(`PDF date ${S.pdf.date}, sheet date ${r.sheetDate}.`);
+    msg(notes.join(' '),notes.length>1?'warn':'ok');
+    $('go').disabled=false;
+  }catch(e){msg(e.message||String(e),'bad');}
+  show();
+}
+
+function show(){
+  const tb=$('tb'),tf=$('tf');tb.textContent='';tf.textContent='';
+  const r=S.res;
+  const rows=[];
+  if(r){
+    r.plan.forEach(x=>rows.push([x.machine,x.row,x.good,x.scrap,'Filled','s-ok']));
+    r.blocked.forEach(x=>rows.push([x.machine||x.label,x.row||'',x.good,x.scrap,'Skipped: formula cell','s-skip']));
+    r.missing.forEach(x=>rows.push([x.label,'',x.good,x.scrap,'Not in Excel','s-none']));
+    r.absent.forEach(x=>rows.push([x.machine,x.row,'','','No PDF data','s-none']));
+  }else if(S.pdf){
+    for(const x of S.pdf.records.values())rows.push([x.label,'',x.good,x.scrap,'From PDF','s-none']);
+  }
+  for(const [m,row,g,s,st,c] of rows){
+    const tr=document.createElement('tr');
+    [[m,''],[row,'r'],[g===''?'':fmt(g),'r'],[s===''?'':fmt(s),'r'],[st,c]].forEach(([v,cl])=>{const td=document.createElement('td');td.textContent=v;if(cl)td.className=cl;tr.append(td);});
+    tb.append(tr);
+  }
+  if(r){const a=r.plan.reduce((t,x)=>t+x.good,0),b=r.plan.reduce((t,x)=>t+x.scrap,0);
+    const tr=document.createElement('tr');['Written to Excel','',fmt(a),fmt(b),''].forEach((v,i)=>{const td=document.createElement('td');td.textContent=v;if(i===2||i===3)td.className='r';tr.append(td);});tf.append(tr);}
+}
+
+async function save(blob,name){
+  const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),4000);
+}
+$('go').addEventListener('click',async()=>{
+  const b=$('go');b.disabled=true;
+  try{const {blob}=await S.wb.export(S.sheet,S.res.plan);const name=S.wb.name.replace(/\.xlsx$/i,'')+'_Completed.xlsx';await save(blob,name);msg(`Downloaded ${name}. Open it in Excel; totals recalculate on open.`,'ok');}
+  catch(e){if(!(e&&e.code==='declined'))msg('Could not build the file: '+(e.message||e.code||e),'bad');}
+  b.disabled=false;
+});
+$('fPdf').addEventListener('change',e=>{load(e.target.files[0]);e.target.value='';});
+$('fXls').addEventListener('change',e=>{load(e.target.files[0]);e.target.value='';});
+$('sheet').addEventListener('change',e=>{S.sheet=e.target.value;run();});
+for(const id of ['dPdf','dXls']){const d=$(id);d.addEventListener('dragover',e=>{e.preventDefault();d.classList.add('over');});d.addEventListener('dragleave',()=>d.classList.remove('over'));}
+window.addEventListener('dragover',e=>e.preventDefault());
+window.addEventListener('drop',e=>{e.preventDefault();document.querySelectorAll('.drop').forEach(d=>d.classList.remove('over'));[...(e.dataTransfer?.files||[])].forEach(load);});
+</script>
+
+</body>
+</html>
