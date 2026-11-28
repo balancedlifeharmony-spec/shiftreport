@@ -158,6 +158,60 @@ async function parsePdf(file){
   }finally{doc.destroy();}
 }
 
+/* Byte-preserving ZIP patch: every untouched entry is copied verbatim from the original file;
+   only replaced entries are recompressed. Keeps Excel's own ZIP layout so Protected View accepts it. */
+const CRC_T=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crc32(b){let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=CRC_T[(c^b[i])&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0;}
+async function deflateRaw(u8){
+  if(typeof CompressionStream==='undefined')return null;
+  const cs=new CompressionStream('deflate-raw');const w=cs.writable.getWriter();w.write(u8);w.close();
+  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+}
+async function patchZip(orig,replace){
+  const dv=new DataView(orig.buffer,orig.byteOffset,orig.byteLength);
+  let eocd=-1;for(let i=orig.length-22;i>=Math.max(0,orig.length-65557);i--){if(dv.getUint32(i,true)===0x06054b50){eocd=i;break;}}
+  if(eocd<0)throw new Error('The workbook file is damaged (no ZIP directory).');
+  const count=dv.getUint16(eocd+10,true),cdSize=dv.getUint32(eocd+12,true),cdOff=dv.getUint32(eocd+16,true);
+  if(cdOff===0xFFFFFFFF||count===0xFFFF)throw new Error('Very large (ZIP64) workbooks are not supported.');
+  const ents=[];let p=cdOff;const dec=new TextDecoder();
+  for(let i=0;i<count;i++){
+    if(dv.getUint32(p,true)!==0x02014b50)throw new Error('The workbook file is damaged (bad directory entry).');
+    const nl=dv.getUint16(p+28,true),xl=dv.getUint16(p+30,true),cl=dv.getUint16(p+32,true);
+    ents.push({cd:p,cdLen:46+nl+xl+cl,name:dec.decode(orig.subarray(p+46,p+46+nl)),local:dv.getUint32(p+42,true)});
+    p+=46+nl+xl+cl;
+  }
+  const byOff=[...ents].sort((a,b)=>a.local-b.local);
+  byOff.forEach((e,i)=>e.end=i+1<byOff.length?byOff[i+1].local:cdOff);
+  const enc=new TextEncoder(),chunks=[],cds=[];let off=0;
+  const done=new Set();
+  for(const e of byOff){
+    const cd=orig.slice(e.cd,e.cd+e.cdLen);const cdv=new DataView(cd.buffer);
+    if(Object.prototype.hasOwnProperty.call(replace,e.name)){
+      done.add(e.name);
+      const raw=typeof replace[e.name]==='string'?enc.encode(replace[e.name]):replace[e.name];
+      let data=await deflateRaw(raw),method=8;if(!data){data=raw;method=0;}
+      const crc=crc32(raw),nameB=orig.subarray(e.cd+46,e.cd+46+cdv.getUint16(28,true));
+      const lh=new Uint8Array(30+nameB.length);const lv=new DataView(lh.buffer);
+      const flags=dv.getUint16(e.local+6,true)&~0x0008; // no data descriptor
+      lv.setUint32(0,0x04034b50,true);lv.setUint16(4,20,true);lv.setUint16(6,flags,true);lv.setUint16(8,method,true);
+      lv.setUint16(10,dv.getUint16(e.local+10,true),true);lv.setUint16(12,dv.getUint16(e.local+12,true),true);
+      lv.setUint32(14,crc,true);lv.setUint32(18,data.length,true);lv.setUint32(22,raw.length,true);lv.setUint16(26,nameB.length,true);lv.setUint16(28,0,true);
+      lh.set(nameB,30);
+      cdv.setUint16(6,20,true);cdv.setUint16(8,flags,true);cdv.setUint16(10,method,true);cdv.setUint32(16,crc,true);cdv.setUint32(20,data.length,true);cdv.setUint32(24,raw.length,true);
+      cdv.setUint32(42,off,true);chunks.push(lh,data);off+=lh.length+data.length;
+    }else{
+      const blk=orig.subarray(e.local,e.end);cdv.setUint32(42,off,true);chunks.push(blk);off+=blk.length;
+    }
+    cds.push({i:ents.indexOf(e),cd});
+  }
+  for(const k in replace)if(!done.has(k))throw new Error('Workbook part not found: '+k);
+  cds.sort((a,b)=>a.i-b.i);
+  const cdStart=off;let cdLen=0;for(const c of cds){chunks.push(c.cd);cdLen+=c.cd.length;}
+  const end=orig.slice(eocd);const ev=new DataView(end.buffer);ev.setUint32(12,cdLen,true);ev.setUint32(16,cdStart,true);
+  chunks.push(end);
+  return new Blob(chunks,{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}
+
 const xml=s=>{const d=new DOMParser().parseFromString(s,'application/xml');if(d.getElementsByTagName('parsererror').length)throw new Error('The workbook contains XML that can’t be read.');return d;};
 const kid=(el,name)=>{for(const c of el.children)if(c.localName===name)return c;return null;};
 const kidText=(el,name)=>{const c=kid(el,name);return c?c.textContent:'';};
@@ -167,7 +221,7 @@ function inRange(a,ref){try{const p=ref.split(':');const [x,y]=coord(a),[x1,y1]=
 
 class Workbook{
   static async open(file){
-    const wb=new Workbook();wb.name=file.name;wb.zip=await JSZip.loadAsync(await file.arrayBuffer());
+    const wb=new Workbook();wb.name=file.name;wb.bytes=new Uint8Array(await file.arrayBuffer());wb.zip=await JSZip.loadAsync(wb.bytes.slice());
     const names=Object.keys(wb.zip.files);
     if(names.some(n=>n.startsWith('_xmlsignatures/')))throw new Error('Digitally signed workbooks aren’t supported. Save an unsigned copy and try again.');
     if(!wb.zip.file('xl/workbook.xml'))throw new Error('This file isn’t an Excel .xlsx workbook.');
@@ -241,21 +295,9 @@ class Workbook{
       if(updates.has(a)){if(kidText(nc,'v')!==updates.get(a)||attrs(c)!==attrs(nc))throw new Error('Verification failed on '+a+'. Export cancelled.');}
       else if(ser.serializeToString(c)!==ser.serializeToString(nc))throw new Error('A non-input cell changed ('+a+'). Export cancelled.');
     }
-    // Rebuild the package entry by entry, in the original order, with no folder entries
-    // (Excel's Protected View rejects ZIPs that contain directory records).
-    const copy=new JSZip();
-    for(const f of Object.values(this.zip.files)){
-      if(f.dir)continue;
-      let data=await f.async('uint8array');
-      if(f.name===this.sheets[name])data=patched;
-      else if(f.name==='xl/workbook.xml'){
-        let wbx=new TextDecoder().decode(data);
-        wbx=wbx.replace(/<calcPr\b[^>]*>/,t=>{t=t.replace(/\s(?:fullCalcOnLoad|forceFullCalc)="[^"]*"/g,'');return t.endsWith('/>')?t.slice(0,-2)+' fullCalcOnLoad="1"/>':t.slice(0,-1)+' fullCalcOnLoad="1">';});
-        data=wbx;
-      }
-      copy.file(f.name,data,{createFolders:false,date:f.date,binary:typeof data!=='string'});
-    }
-    const blob=await copy.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+    let wbx=await this.zip.file('xl/workbook.xml').async('string');
+    wbx=wbx.replace(/<calcPr\b[^>]*>/,t=>{t=t.replace(/\s(?:fullCalcOnLoad|forceFullCalc)="[^"]*"/g,'');return t.endsWith('/>')?t.slice(0,-2)+' fullCalcOnLoad="1"/>':t.slice(0,-1)+' fullCalcOnLoad="1">';});
+    const blob=await patchZip(this.bytes,{[this.sheets[name]]:patched,'xl/workbook.xml':wbx});
     return {blob,cells:updates.size};
   }
 }
